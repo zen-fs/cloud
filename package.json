@@ -36,8 +36,6 @@
 	},
 	"files": [
 		"dist",
-		"src",
-		"license.md",
 		"tsconfig.json"
 	],
 	"exports": {
