@@ -53,6 +53,7 @@ export abstract class CloudFS<TError> extends Async(FileSystem) {
 		return await this._stat(path).catch(this._convertAndThrow);
 	}
 
+	/** Creates the file or directory and sets `inode` fields */
 	protected abstract _create(path: string, inode: Inode): Promise<void>;
 
 	public async createFile(path: string, options: CreationOptions): Promise<Inode> {
@@ -82,8 +83,9 @@ export abstract class CloudFS<TError> extends Async(FileSystem) {
 		const parentInode = await this.stat(parent).catch(this._convertAndThrow);
 		if (parentInode && !(parentInode.mode & S_IFDIR)) throw withErrno('ENOTDIR');
 
-		await this._create(path, new Inode({ mode: options.mode | S_IFDIR })).catch(this._convertAndThrow);
-		return new Inode({ mode: options.mode | S_IFDIR });
+		const inode = new Inode({ mode: options.mode | S_IFDIR });
+		await this._create(path, inode).catch(this._convertAndThrow);
+		return inode;
 	}
 
 	protected _touch?(path: string, inode: Partial<InodeLike>): Promise<void>;
