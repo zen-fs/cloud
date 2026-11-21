@@ -4,7 +4,19 @@ import { Inode } from '@zenfs/core';
 import { S_IFDIR, S_IFLNK, S_IFREG } from '@zenfs/core/constants';
 import type * as DB from 'dropbox';
 import { withErrno, type Exception } from 'kerium';
-import { CloudFS, type CloudFSOptions } from './cloudfs.js';
+import { CloudFS, inoFrom, narrowIno, type CloudFSOptions } from './cloudfs.js';
+
+/**
+ * Derives a 64-bit inode number from a Dropbox ID.
+ * @privateRemarks
+ * The ID format is undocumented. IDs seen so far are an account ID then a counter,
+ * so the counter keeps inode numbers unique within an account and the account ID separates shared folders.
+ */
+function inoOf(id: string): bigint {
+	if (!/^id:[\w-]{22}$/.test(id)) return inoFrom(id);
+	const view = new DataView(Uint8Array.fromBase64(id.slice(3), { alphabet: 'base64url' }).buffer);
+	return view.getBigUint64(0) ^ view.getBigUint64(8);
+}
 
 /**
  * Dropbox paths do not begin with a /,
@@ -120,13 +132,14 @@ export class DropboxFS extends CloudFS<DBReject> {
 		switch (result['.tag']) {
 			case 'file':
 				return new Inode({
+					ino: narrowIno(inoOf(result.id)),
 					mode: (result.symlink_info ? S_IFLNK : S_IFREG) | 0o777,
 					size: result.symlink_info?.target?.length || result.size,
 					atimeMs: Date.now(),
 					mtimeMs: Date.parse(result.server_modified),
 				});
 			case 'folder':
-				return new Inode({ mode: S_IFDIR });
+				return new Inode({ ino: narrowIno(inoOf(result.id)), mode: S_IFDIR });
 			case 'deleted':
 				throw withErrno('ENOENT');
 			default:
@@ -136,12 +149,14 @@ export class DropboxFS extends CloudFS<DBReject> {
 
 	protected async _create(path: string, inode: Inode): Promise<void> {
 		if (inode.mode & S_IFDIR) {
-			await this.client.filesCreateFolderV2({ path: fixPath(path) });
+			const { result } = await this.client.filesCreateFolderV2({ path: fixPath(path) });
+			inode.ino = narrowIno(inoOf(result.metadata.id));
 		} else {
-			await this.client.filesUpload({
+			const { result } = await this.client.filesUpload({
 				contents: new Blob([new Uint8Array()], { type: 'octet/stream' }),
 				path: fixPath(path),
 			});
+			inode.ino = narrowIno(inoOf(result.id));
 		}
 	}
 
@@ -215,6 +230,5 @@ export const _Dropbox = {
 	},
 } satisfies Backend<DropboxFS, DropboxOptions>;
 type _Dropbox = typeof _Dropbox;
-// eslint-disable-next-line @typescript-eslint/no-empty-object-type
 interface Dropbox extends _Dropbox {}
 export const Dropbox: Dropbox = _Dropbox;

@@ -5,7 +5,7 @@ import type { Backend, FileSystem, InodeLike } from '@zenfs/core';
 import { _inode_fields, InMemory, Inode, normalizePath } from '@zenfs/core';
 import { S_IFDIR, S_IFMT, S_IFREG } from '@zenfs/core/constants';
 import { withErrno, type Exception } from 'kerium';
-import { CloudFS, type CloudFSOptions } from './cloudfs.js';
+import { CloudFS, inoFrom, narrowIno, type CloudFSOptions } from './cloudfs.js';
 
 /** User-defined object metadata, whose keys S3 stores in lowercase */
 export interface Metadata extends Record<string, string> {}
@@ -22,6 +22,7 @@ function stringifyStats(stats: Partial<InodeLike>): Metadata {
 function parseStats(metadata: Metadata): Inode {
 	const data: Partial<InodeLike> = {};
 	for (const prop of _inode_fields) {
+		if (prop == 'ino') continue;
 		const value = metadata[prop.toLowerCase()];
 		if (value !== undefined) data[prop] = +value;
 	}
@@ -48,6 +49,26 @@ function convertError(error: _S3Error): Exception {
 	}
 }
 
+/** Where the next unused inode number is stored, after the prefix. The empty segment means no path maps to it. */
+const counterKey = '/.zenfs-ino';
+
+/**
+ * The end of the inode numbers the counter can hand out
+ * @todo [core v3.0] switch to 2n ** 64n
+ */
+const inoLimit = 2n ** 32n;
+
+/** The inode number stored in an object's metadata, or 0 if there is none */
+function storedIno(metadata: Metadata): bigint {
+	return /^\d+$/.test(metadata.ino ?? '') ? BigInt(metadata.ino) : 0n;
+}
+
+/** How many inode numbers are reserved from the counter at once */
+const reservedIDs = 256n;
+
+/** How many times reserving inode numbers is attempted when other clients change the counter at the same time */
+const maxReserveAttempts = 16;
+
 function checkStatus(metadata: ResponseMetadata, ...expected: number[]) {
 	if (expected.some(code => code == metadata.httpStatusCode)) return;
 }
@@ -57,11 +78,17 @@ export class S3FileSystem extends CloudFS<_S3Error> {
 
 	declare _sync?: FileSystem;
 
+	/** The next inode number to use, and the end of those reserved */
+	private inos = { next: 0n, end: 0n };
+	private reserving?: Promise<void>;
+
+	// @todo [breaking] switch this to take `protected options` and set fields
 	public constructor(
 		protected client: S3,
 		protected bucketName: string,
 		prefix: string = '',
-		cacheTTL?: number
+		cacheTTL?: number,
+		protected readonly randomInos: boolean = false
 	) {
 		super(0x61777333, 'nfs-s3', cacheTTL, convertError);
 		const normalized = normalizePath('/' + prefix).slice(1);
@@ -80,6 +107,59 @@ export class S3FileSystem extends CloudFS<_S3Error> {
 	/** The key of the object for `path` */
 	protected key(path: string): string {
 		return this.prefix + path.slice(1);
+	}
+
+	/** Allocates an inode number from the counter, or a random one with `randomInos` */
+	protected async allocIno(): Promise<bigint> {
+		if (this.randomInos) return crypto.getRandomValues(new BigUint64Array(1))[0];
+
+		while (this.inos.next >= this.inos.end) {
+			this.reserving ??= this.reserveInos().finally(() => (this.reserving = undefined));
+			await this.reserving;
+		}
+
+		return this.inos.next++;
+	}
+
+	/** Reserves inode numbers by advancing the counter, which conditional writes keep consistent between clients */
+	private async reserveInos(): Promise<void> {
+		const Key = this.prefix + counterKey;
+
+		for (let attempt = 0; attempt < maxReserveAttempts; attempt++) {
+			let start = 1n;
+			let etag: string | undefined;
+			try {
+				const { Body, ETag } = await this.client.getObject({ Bucket: this.bucketName, Key });
+				const text = (await Body?.transformToString()) ?? '';
+				if (!/^\d+$/.test(text)) throw withErrno('EIO', 'Invalid inode counter');
+				start = BigInt(text);
+				etag = ETag;
+			} catch (error) {
+				if (statusOf(error) != 404) throw error;
+			}
+
+			if (start < 1n) throw withErrno('EIO', 'Invalid inode counter');
+			const end = start + reservedIDs;
+			if (end > inoLimit) throw withErrno('ENOSPC', 'No inode numbers left');
+
+			try {
+				await this.client.putObject({
+					Bucket: this.bucketName,
+					Key,
+					Body: String(end),
+					...(etag ? { IfMatch: etag } : { IfNoneMatch: '*' }),
+				});
+			} catch (error) {
+				const status = statusOf(error);
+				if (status == 409 || status == 412) continue;
+				throw error;
+			}
+
+			this.inos = { next: start, end };
+			return;
+		}
+
+		throw withErrno('EBUSY', 'The inode counter kept changing while reserving inode numbers');
 	}
 
 	/** Lists every key that starts with `prefix` */
@@ -112,6 +192,7 @@ export class S3FileSystem extends CloudFS<_S3Error> {
 			});
 
 			const inode = parseStats(Metadata);
+			inode.ino = narrowIno(storedIno(Metadata) || inoFrom(key));
 			inode.size = ContentLength ?? 0;
 			if (!(inode.mode & S_IFMT)) inode.mode = (inode.mode & 0o7777 || 0o644) | S_IFREG;
 			if (!('mtimems' in Metadata) && LastModified) inode.mtimeMs = LastModified.getTime();
@@ -127,7 +208,7 @@ export class S3FileSystem extends CloudFS<_S3Error> {
 			});
 			if (!KeyCount) throw error;
 
-			return new Inode({ mode: S_IFDIR | 0o755 });
+			return new Inode({ ino: narrowIno(inoFrom(key)), mode: S_IFDIR | 0o755 });
 		}
 	}
 
@@ -192,6 +273,8 @@ export class S3FileSystem extends CloudFS<_S3Error> {
 		// The root directory should always exist
 		if (path === '/') throw withErrno('EEXIST');
 
+		inode.ino = narrowIno(await this.allocIno());
+
 		const { $metadata: $md } = await this.client.putObject({
 			Bucket: this.bucketName,
 			Key: this.key(path),
@@ -218,12 +301,15 @@ export class S3FileSystem extends CloudFS<_S3Error> {
 	protected async _touch(path: string, inode: Partial<InodeLike>): Promise<void> {
 		const data = await this._read(path);
 
+		const metadata = stringifyStats(inode);
+		if (!+(metadata.ino ?? 0)) metadata.ino = (await this._stat(path)).ino.toString();
+
 		const { $metadata: $md } = await this.client.putObject({
 			Bucket: this.bucketName,
 			Key: this.key(path),
 			Body: data,
 			ContentLength: data.byteLength,
-			Metadata: stringifyStats(inode),
+			Metadata: metadata,
 		});
 
 		checkStatus($md, 200);
@@ -249,6 +335,11 @@ export interface S3Options extends CloudFSOptions {
 	bucketName: string;
 	client: S3;
 	prefix?: string;
+	/**
+	 * Use random inode numbers instead of a counter stored in the bucket.
+	 * The counter relies on conditional writes, which some S3-compatible services do not support.
+	 */
+	randomInos?: boolean;
 }
 
 const _S3Bucket = {
@@ -258,15 +349,15 @@ const _S3Bucket = {
 		client: { type: 'object', required: true },
 		prefix: { type: 'string', required: false },
 		cacheTTL: { type: 'number', required: false },
+		randomInos: { type: 'boolean', required: false },
 	},
 	isAvailable(): boolean {
 		return true;
 	},
 	create(opt: S3Options): S3FileSystem {
-		return new S3FileSystem(opt.client, opt.bucketName, opt.prefix, opt.cacheTTL);
+		return new S3FileSystem(opt.client, opt.bucketName, opt.prefix, opt.cacheTTL, opt.randomInos);
 	},
 } as const satisfies Backend<S3FileSystem, S3Options>;
 type _S3Bucket = typeof _S3Bucket;
-// eslint-disable-next-line @typescript-eslint/no-empty-object-type
 export interface S3Bucket extends _S3Bucket {}
 export const S3Bucket: S3Bucket = _S3Bucket;

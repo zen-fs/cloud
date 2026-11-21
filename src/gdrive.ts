@@ -5,7 +5,7 @@ import { basename, dirname, join } from '@zenfs/core/path';
 import { S_IFDIR, S_IFREG } from '@zenfs/core/constants';
 import { withErrno, type Exception } from 'kerium';
 import { encodeASCII } from 'utilium';
-import { CloudFS, type CloudFSOptions } from './cloudfs.js';
+import { CloudFS, inoFrom, narrowIno, type CloudFSOptions } from './cloudfs.js';
 
 type DriveError = Error & { code?: number };
 
@@ -101,14 +101,16 @@ export class GoogleDriveFS extends CloudFS<DriveError> {
 		const cachedStats = this.nodeCache.get(path);
 		if (cachedStats) return cachedStats;
 
+		const fileId = await this.getFileId(path);
 		const { result } = await this.drive.files.get({
-			fileId: await this.getFileId(path),
+			fileId,
 			fields: 'mimeType, size, modifiedTime',
 		});
 
 		const isDirectory = result.mimeType === 'application/vnd.google-apps.folder';
 
 		const inode = new Inode({
+			ino: narrowIno(inoFrom(fileId)),
 			mode: isDirectory ? S_IFDIR | 0o777 : S_IFREG | 0o666,
 			size: parseInt(result.size!),
 			mtimeMs: new Date(result.modifiedTime!).getTime(),
@@ -133,6 +135,7 @@ export class GoogleDriveFS extends CloudFS<DriveError> {
 			fields: 'id',
 		});
 
+		inode.ino = narrowIno(inoFrom(result.id!));
 		this.pathCache.set(path, result.id!);
 		this.nodeCache.set(path, inode);
 		this.clearCaches(dirname(path));

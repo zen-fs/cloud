@@ -5,6 +5,7 @@ import { dirname } from '@zenfs/core/path';
 import { S_IFDIR, S_IFREG } from '@zenfs/core/constants';
 import { Exception, withErrno } from 'kerium';
 import { extendBuffer } from 'utilium/buffer';
+import { encodeUTF8 } from 'utilium';
 
 interface CacheEntry {
 	time: number;
@@ -17,6 +18,23 @@ export interface CloudFSOptions {
 	 * @default 3600 // 1 hour
 	 */
 	cacheTTL?: number;
+}
+
+/**
+ * Derives a 64-bit inode number from an ID the service keeps for the file, so it is the same after a reload.
+ */
+export function inoFrom(id: string): bigint {
+	let hash = 0xcbf29ce484222325n;
+	for (const byte of encodeUTF8(id)) hash = BigInt.asUintN(64, (hash ^ BigInt(byte)) * 0x100000001b3n);
+	return hash;
+}
+
+/**
+ * Narrows a 64-bit inode number to the 32 bits core 2.x stores, never returning the root's.
+ * @todo [core v3.0] Remove this, inline || 1n when it makes sense
+ */
+export function narrowIno(ino: bigint): number {
+	return Number(BigInt.asUintN(32, ino)) || 1;
 }
 
 /**
