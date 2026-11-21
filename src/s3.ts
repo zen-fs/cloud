@@ -3,16 +3,17 @@ import type { S3 } from '@aws-sdk/client-s3';
 import type { ResponseMetadata } from '@aws-sdk/types';
 import type { Backend, FileSystem, InodeLike } from '@zenfs/core';
 import { _inode_fields, InMemory, Inode, normalizePath } from '@zenfs/core';
-import { join } from '@zenfs/core/path';
-import { log, withErrno, type Exception } from 'kerium';
+import { withErrno, type Exception } from 'kerium';
 import { CloudFS, type CloudFSOptions } from './cloudfs.js';
 
-export type Metadata = Partial<Record<keyof InodeLike, string>>;
+/** User-defined object metadata, whose keys S3 stores in lowercase */
+export interface Metadata extends Record<string, string> {}
 
-function stringifyStats(stats: Partial<InodeLike>): Partial<Metadata> {
-	const data: Partial<Metadata> = {};
+/** Converts metadata to store with an object, leaving out the size since it is the object's content length */
+function stringifyStats(stats: Partial<InodeLike>): Metadata {
+	const data: Metadata = {};
 	for (const prop of _inode_fields) {
-		if (prop in stats) data[prop] = stats[prop]?.toString();
+		if (prop != 'size' && prop in stats) data[prop.toLowerCase()] = String(stats[prop]);
 	}
 	return data;
 }
@@ -20,7 +21,8 @@ function stringifyStats(stats: Partial<InodeLike>): Partial<Metadata> {
 function parseStats(metadata: Metadata): Inode {
 	const data: Partial<InodeLike> = {};
 	for (const prop of _inode_fields) {
-		if (prop in metadata) data[prop] = +metadata[prop]!;
+		const value = metadata[prop.toLowerCase()];
+		if (value !== undefined) data[prop] = +value;
 	}
 	return new Inode(data);
 }
@@ -50,7 +52,8 @@ export class S3FileSystem extends CloudFS<_S3Error> {
 		cacheTTL?: number
 	) {
 		super(0x61777333, 'nfs-s3', cacheTTL, convertError);
-		this.prefix = normalizePath('/' + prefix + '/').slice(1);
+		const normalized = normalizePath('/' + prefix).slice(1);
+		this.prefix = normalized ? normalized + '/' : '';
 		this._sync = InMemory.create({ label: 's3:' + bucketName });
 	}
 
@@ -62,50 +65,55 @@ export class S3FileSystem extends CloudFS<_S3Error> {
 		});
 	}
 
-	/**
-	 * @todo Handle prefix
-	 */
+	/** The key of the object for `path` */
+	protected key(path: string): string {
+		return this.prefix + path.slice(1);
+	}
+
 	public async _stat(path: string): Promise<Inode> {
+		const key = this.key(path);
 		const { Metadata, ContentLength, LastModified } = await this.client.headObject({
 			Bucket: this.bucketName,
-			Key: path.slice(1),
+			Key: key,
 		});
 
 		if (!Metadata) throw withErrno('ENODATA');
 
-		const inode = parseStats(Metadata as Metadata);
+		const inode = parseStats(Metadata);
 
-		if (inode.size != ContentLength) log.warn('s3fs: Mismatch between stats size and content length at ' + path);
-		if (inode.mtimeMs != LastModified?.getTime()) throw withErrno('EBADMSG');
+		inode.size = ContentLength ?? 0;
+		if (!('mtimems' in Metadata) && LastModified) inode.mtimeMs = LastModified.getTime();
 
 		return inode;
 	}
 
 	public async readdir(path: string): Promise<string[]> {
-		const response = await this.client.listObjectsV2({
-			Bucket: this.bucketName,
-			Prefix: path == '/' ? this.prefix : path.slice(1),
-			Delimiter: '/',
-		});
+		const prefix = path == '/' ? this.prefix : this.key(path) + '/';
+		const names = new Set<string>();
 
-		// Special handling for root directory
-		if (path == '/' && !response.Contents?.length && !response.CommonPrefixes?.length) {
-			return [];
-		}
+		let token: string | undefined;
+		do {
+			const response = await this.client.listObjectsV2({
+				Bucket: this.bucketName,
+				Prefix: prefix,
+				Delimiter: '/',
+				ContinuationToken: token,
+			});
 
-		const directories =
-			response.CommonPrefixes?.map(prefix => prefix.Prefix!.replace(path, '').replace(/\/$/, '')) || [];
-		const files =
-			response.Contents?.filter(content => content.Key != path).map(content => content.Key!.replace(path, '')) ||
-			[];
+			for (const { Prefix } of response.CommonPrefixes ?? []) names.add(Prefix!.slice(prefix.length, -1));
+			for (const { Key } of response.Contents ?? []) names.add(Key!.slice(prefix.length));
 
-		return [...directories, ...files].filter(name => name.length);
+			token = response.NextContinuationToken;
+		} while (token);
+
+		names.delete('');
+		return [...names];
 	}
 
 	protected async _delete(path: string): Promise<void> {
 		if (path == '/') throw withErrno('EPERM');
 
-		const { $metadata: $md } = await this.client.deleteObject({ Bucket: this.bucketName, Key: path });
+		const { $metadata: $md } = await this.client.deleteObject({ Bucket: this.bucketName, Key: this.key(path) });
 
 		checkStatus($md, 204);
 	}
@@ -113,8 +121,8 @@ export class S3FileSystem extends CloudFS<_S3Error> {
 	public async _move(from: string, to: string): Promise<void> {
 		const { $metadata: $md } = await this.client.copyObject({
 			Bucket: this.bucketName,
-			CopySource: join(this.bucketName, from),
-			Key: to.slice(1),
+			CopySource: [this.bucketName, ...this.key(from).split('/')].map(encodeURIComponent).join('/'),
+			Key: this.key(to),
 		});
 
 		checkStatus($md, 200);
@@ -128,7 +136,7 @@ export class S3FileSystem extends CloudFS<_S3Error> {
 
 		const { $metadata: $md } = await this.client.putObject({
 			Bucket: this.bucketName,
-			Key: path.slice(1),
+			Key: this.key(path),
 			Body: new Uint8Array(),
 			ContentLength: 0,
 			Metadata: stringifyStats(inode),
@@ -138,7 +146,7 @@ export class S3FileSystem extends CloudFS<_S3Error> {
 	}
 
 	protected async _read(path: string): Promise<Uint8Array> {
-		const { $metadata: $md, Body } = await this.client.getObject({ Bucket: this.bucketName, Key: path });
+		const { $metadata: $md, Body } = await this.client.getObject({ Bucket: this.bucketName, Key: this.key(path) });
 
 		checkStatus($md, 200);
 
@@ -154,7 +162,7 @@ export class S3FileSystem extends CloudFS<_S3Error> {
 
 		const { $metadata: $md } = await this.client.putObject({
 			Bucket: this.bucketName,
-			Key: path.slice(1),
+			Key: this.key(path),
 			Body: data,
 			ContentLength: data.byteLength,
 			Metadata: stringifyStats(inode),
@@ -168,7 +176,7 @@ export class S3FileSystem extends CloudFS<_S3Error> {
 
 		const { $metadata: $md } = await this.client.putObject({
 			Bucket: this.bucketName,
-			Key: path.slice(1),
+			Key: this.key(path),
 			Body: data,
 			ContentLength: data.byteLength,
 			ContentType: 'application/octet-stream',
