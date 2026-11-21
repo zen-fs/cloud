@@ -3,6 +3,7 @@ import type { S3 } from '@aws-sdk/client-s3';
 import type { ResponseMetadata } from '@aws-sdk/types';
 import type { Backend, FileSystem, InodeLike } from '@zenfs/core';
 import { _inode_fields, InMemory, Inode, normalizePath } from '@zenfs/core';
+import { S_IFDIR, S_IFMT, S_IFREG } from '@zenfs/core/constants';
 import { withErrno, type Exception } from 'kerium';
 import { CloudFS, type CloudFSOptions } from './cloudfs.js';
 
@@ -30,10 +31,21 @@ function parseStats(metadata: Metadata): Inode {
 /**
  * @internal @hidden
  */
-type _S3Error = Error & { name?: string };
+type _S3Error = Error & { name?: string; $metadata?: ResponseMetadata };
 
-function convertError(error: _S3Error): never {
-	throw withErrno('EREMOTEIO', error.message);
+function statusOf(error: unknown): number | undefined {
+	return (error as _S3Error | undefined)?.$metadata?.httpStatusCode;
+}
+
+function convertError(error: _S3Error): Exception {
+	switch (statusOf(error)) {
+		case 403:
+			return withErrno('EACCES', error.message);
+		case 404:
+			return withErrno('ENOENT', error.message);
+		default:
+			return withErrno('EREMOTEIO', error.message);
+	}
 }
 
 function checkStatus(metadata: ResponseMetadata, ...expected: number[]) {
@@ -70,41 +82,79 @@ export class S3FileSystem extends CloudFS<_S3Error> {
 		return this.prefix + path.slice(1);
 	}
 
+	/** Lists every key that starts with `prefix` */
+	private async keysWithPrefix(prefix: string): Promise<string[]> {
+		const keys: string[] = [];
+		let token: string | undefined;
+		do {
+			const response = await this.client.listObjectsV2({
+				Bucket: this.bucketName,
+				Prefix: prefix,
+				ContinuationToken: token,
+			});
+			for (const { Key } of response.Contents ?? []) keys.push(Key!);
+			token = response.NextContinuationToken;
+		} while (token);
+		return keys;
+	}
+
 	public async _stat(path: string): Promise<Inode> {
 		const key = this.key(path);
-		const { Metadata, ContentLength, LastModified } = await this.client.headObject({
-			Bucket: this.bucketName,
-			Key: key,
-		});
 
-		if (!Metadata) throw withErrno('ENODATA');
+		try {
+			const {
+				Metadata = {},
+				ContentLength,
+				LastModified,
+			} = await this.client.headObject({
+				Bucket: this.bucketName,
+				Key: key,
+			});
 
-		const inode = parseStats(Metadata);
+			const inode = parseStats(Metadata);
+			inode.size = ContentLength ?? 0;
+			if (!(inode.mode & S_IFMT)) inode.mode = (inode.mode & 0o7777 || 0o644) | S_IFREG;
+			if (!('mtimems' in Metadata) && LastModified) inode.mtimeMs = LastModified.getTime();
 
-		inode.size = ContentLength ?? 0;
-		if (!('mtimems' in Metadata) && LastModified) inode.mtimeMs = LastModified.getTime();
+			return inode;
+		} catch (error) {
+			if (statusOf(error) != 404) throw error;
 
-		return inode;
+			const { KeyCount } = await this.client.listObjectsV2({
+				Bucket: this.bucketName,
+				Prefix: key + '/',
+				MaxKeys: 1,
+			});
+			if (!KeyCount) throw error;
+
+			return new Inode({ mode: S_IFDIR | 0o755 });
+		}
 	}
 
 	public async readdir(path: string): Promise<string[]> {
 		const prefix = path == '/' ? this.prefix : this.key(path) + '/';
 		const names = new Set<string>();
 
-		let token: string | undefined;
-		do {
-			const response = await this.client.listObjectsV2({
-				Bucket: this.bucketName,
-				Prefix: prefix,
-				Delimiter: '/',
-				ContinuationToken: token,
-			});
+		try {
+			let token: string | undefined;
+			do {
+				const response = await this.client.listObjectsV2({
+					Bucket: this.bucketName,
+					Prefix: prefix,
+					Delimiter: '/',
+					ContinuationToken: token,
+				});
 
-			for (const { Prefix } of response.CommonPrefixes ?? []) names.add(Prefix!.slice(prefix.length, -1));
-			for (const { Key } of response.Contents ?? []) names.add(Key!.slice(prefix.length));
+				for (const { Prefix } of response.CommonPrefixes ?? []) names.add(Prefix!.slice(prefix.length, -1));
+				for (const { Key } of response.Contents ?? []) names.add(Key!.slice(prefix.length));
 
-			token = response.NextContinuationToken;
-		} while (token);
+				token = response.NextContinuationToken;
+			} while (token);
+
+			if (!names.size && path != '/' && !((await this._stat(path)).mode & S_IFDIR)) throw withErrno('ENOTDIR');
+		} catch (error) {
+			throw error instanceof Error && 'errno' in error ? error : convertError(error as _S3Error);
+		}
 
 		names.delete('');
 		return [...names];
@@ -119,15 +169,23 @@ export class S3FileSystem extends CloudFS<_S3Error> {
 	}
 
 	public async _move(from: string, to: string): Promise<void> {
-		const { $metadata: $md } = await this.client.copyObject({
-			Bucket: this.bucketName,
-			CopySource: [this.bucketName, ...this.key(from).split('/')].map(encodeURIComponent).join('/'),
-			Key: this.key(to),
-		});
+		const source = this.key(from);
+		const target = this.key(to);
 
-		checkStatus($md, 200);
+		const keys =
+			(await this._stat(from)).mode & S_IFDIR
+				? (await this.keysWithPrefix(source)).filter(key => key == source || key.startsWith(source + '/'))
+				: [source];
 
-		await this.unlink(from);
+		for (const key of keys) {
+			await this.client.copyObject({
+				Bucket: this.bucketName,
+				CopySource: [this.bucketName, ...key.split('/')].map(encodeURIComponent).join('/'),
+				Key: target + key.slice(source.length),
+			});
+		}
+
+		for (const key of keys) await this.client.deleteObject({ Bucket: this.bucketName, Key: key });
 	}
 
 	protected async _create(path: string, inode: Inode): Promise<void> {
