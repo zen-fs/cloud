@@ -1,6 +1,6 @@
 {
 	"name": "@zenfs/cloud",
-	"version": "0.2.8",
+	"version": "0.3.0",
 	"description": "ZenFS Cloud backends",
 	"funding": {
 		"type": "individual",
