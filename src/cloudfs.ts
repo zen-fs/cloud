@@ -22,19 +22,12 @@ export interface CloudFSOptions {
 
 /**
  * Derives a 64-bit inode number from an ID the service keeps for the file, so it is the same after a reload.
+ * It is never the root's inode number.
  */
 export function inoFrom(id: string): bigint {
 	let hash = 0xcbf29ce484222325n;
 	for (const byte of encodeUTF8(id)) hash = BigInt.asUintN(64, (hash ^ BigInt(byte)) * 0x100000001b3n);
-	return hash;
-}
-
-/**
- * Narrows a 64-bit inode number to the 32 bits core 2.x stores, never returning the root's.
- * @todo [core v3.0] Remove this, inline || 1n when it makes sense
- */
-export function narrowIno(ino: bigint): number {
-	return Number(BigInt.asUintN(32, ino)) || 1;
+	return hash || 1n;
 }
 
 /**
@@ -120,17 +113,19 @@ export abstract class CloudFS<TError> extends Async(FileSystem) {
 
 	protected abstract _read(path: string, syscall: string): Promise<Uint8Array>;
 
-	public async read(path: string, buffer: Uint8Array, offset: number, end: number): Promise<void> {
-		const data = await this.getValidContents(path, 'read');
-		buffer.set(data.subarray(offset, end));
+	public async read(path: string, buffer: Uint8Array, offset: number, end: number): Promise<number> {
+		const data = (await this.getValidContents(path, 'read')).subarray(offset, end);
+		buffer.set(data);
+		return data.byteLength;
 	}
 
 	protected abstract _write(path: string, buffer: Uint8Array, syscall: string): Promise<void>;
 
-	public async write(path: string, data: Uint8Array, offset: number = 0): Promise<void> {
+	public async write(path: string, data: Uint8Array, offset: number = 0): Promise<number> {
 		const buffer = extendBuffer(await this.getValidContents(path, 'write'), offset + data.byteLength);
 		buffer.set(data, offset);
 		await this._write(path, buffer, 'write').catch(this._convertAndThrow);
+		return data.byteLength;
 	}
 
 	protected partialCache = new Map<string, CacheEntry>();

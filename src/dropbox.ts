@@ -4,7 +4,7 @@ import { Inode } from '@zenfs/core';
 import { S_IFDIR, S_IFLNK, S_IFREG } from '@zenfs/core/constants';
 import type * as DB from 'dropbox';
 import { withErrno, type Exception } from 'kerium';
-import { CloudFS, inoFrom, narrowIno, type CloudFSOptions } from './cloudfs.js';
+import { CloudFS, inoFrom, type CloudFSOptions } from './cloudfs.js';
 
 /**
  * Derives a 64-bit inode number from a Dropbox ID.
@@ -132,14 +132,14 @@ export class DropboxFS extends CloudFS<DBReject> {
 		switch (result['.tag']) {
 			case 'file':
 				return new Inode({
-					ino: narrowIno(inoOf(result.id)),
+					ino: inoOf(result.id),
 					mode: (result.symlink_info ? S_IFLNK : S_IFREG) | 0o777,
 					size: result.symlink_info?.target?.length || result.size,
 					atimeMs: Date.now(),
 					mtimeMs: Date.parse(result.server_modified),
 				});
 			case 'folder':
-				return new Inode({ ino: narrowIno(inoOf(result.id)), mode: S_IFDIR });
+				return new Inode({ ino: inoOf(result.id), mode: S_IFDIR });
 			case 'deleted':
 				throw withErrno('ENOENT');
 			default:
@@ -150,13 +150,13 @@ export class DropboxFS extends CloudFS<DBReject> {
 	protected async _create(path: string, inode: Inode): Promise<void> {
 		if (inode.mode & S_IFDIR) {
 			const { result } = await this.client.filesCreateFolderV2({ path: fixPath(path) });
-			inode.ino = narrowIno(inoOf(result.metadata.id));
+			inode.ino = inoOf(result.metadata.id);
 		} else {
 			const { result } = await this.client.filesUpload({
 				contents: new Blob([new Uint8Array()], { type: 'octet/stream' }),
 				path: fixPath(path),
 			});
-			inode.ino = narrowIno(inoOf(result.id));
+			inode.ino = inoOf(result.id);
 		}
 	}
 

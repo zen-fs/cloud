@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 import type { S3 } from '@aws-sdk/client-s3';
 import type { ResponseMetadata } from '@aws-sdk/types';
-import type { Backend, FileSystem, InodeLike } from '@zenfs/core';
-import { _inode_fields, InMemory, Inode, normalizePath } from '@zenfs/core';
+import type { Backend, InodeLike } from '@zenfs/core';
+import { _inode_fields, Inode, normalizePath } from '@zenfs/core';
 import { S_IFDIR, S_IFMT, S_IFREG } from '@zenfs/core/constants';
 import { withErrno, type Exception } from 'kerium';
-import { CloudFS, inoFrom, narrowIno, type CloudFSOptions } from './cloudfs.js';
+import { CloudFS, inoFrom, type CloudFSOptions } from './cloudfs.js';
 
 /** User-defined object metadata, whose keys S3 stores in lowercase */
 export interface Metadata extends Record<string, string> {}
@@ -20,11 +20,11 @@ function stringifyStats(stats: Partial<InodeLike>): Metadata {
 }
 
 function parseStats(metadata: Metadata): Inode {
-	const data: Partial<InodeLike> = {};
+	const data: Record<string, number | bigint> = {};
 	for (const prop of _inode_fields) {
 		if (prop == 'ino') continue;
 		const value = metadata[prop.toLowerCase()];
-		if (value !== undefined) data[prop] = +value;
+		if (value !== undefined) data[prop] = prop == 'data' ? BigInt(value) : +value;
 	}
 	return new Inode(data);
 }
@@ -52,11 +52,8 @@ function convertError(error: _S3Error): Exception {
 /** Where the next unused inode number is stored, after the prefix. The empty segment means no path maps to it. */
 const counterKey = '/.zenfs-ino';
 
-/**
- * The end of the inode numbers the counter can hand out
- * @todo [core v3.0] switch to 2n ** 64n
- */
-const inoLimit = 2n ** 32n;
+/** The end of the inode numbers the counter can hand out */
+const inoLimit = 2n ** 64n;
 
 /** The inode number stored in an object's metadata, or 0 if there is none */
 function storedIno(metadata: Metadata): bigint {
@@ -76,8 +73,6 @@ function checkStatus(metadata: ResponseMetadata, ...expected: number[]) {
 export class S3FileSystem extends CloudFS<_S3Error> {
 	protected prefix: string;
 
-	declare _sync?: FileSystem;
-
 	/** The next inode number to use, and the end of those reserved */
 	private inos = { next: 0n, end: 0n };
 	private reserving?: Promise<void>;
@@ -93,7 +88,6 @@ export class S3FileSystem extends CloudFS<_S3Error> {
 		super(0x61777333, 'nfs-s3', cacheTTL, convertError);
 		const normalized = normalizePath('/' + prefix).slice(1);
 		this.prefix = normalized ? normalized + '/' : '';
-		this._sync = InMemory.create({ label: 's3:' + bucketName });
 	}
 
 	public async ready() {
@@ -111,7 +105,7 @@ export class S3FileSystem extends CloudFS<_S3Error> {
 
 	/** Allocates an inode number from the counter, or a random one with `randomInos` */
 	protected async allocIno(): Promise<bigint> {
-		if (this.randomInos) return crypto.getRandomValues(new BigUint64Array(1))[0];
+		if (this.randomInos) return crypto.getRandomValues(new BigUint64Array(1))[0] || 1n;
 
 		while (this.inos.next >= this.inos.end) {
 			this.reserving ??= this.reserveInos().finally(() => (this.reserving = undefined));
@@ -192,7 +186,7 @@ export class S3FileSystem extends CloudFS<_S3Error> {
 			});
 
 			const inode = parseStats(Metadata);
-			inode.ino = narrowIno(storedIno(Metadata) || inoFrom(key));
+			inode.ino = storedIno(Metadata) || inoFrom(key);
 			inode.size = ContentLength ?? 0;
 			if (!(inode.mode & S_IFMT)) inode.mode = (inode.mode & 0o7777 || 0o644) | S_IFREG;
 			if (!('mtimems' in Metadata) && LastModified) inode.mtimeMs = LastModified.getTime();
@@ -208,7 +202,7 @@ export class S3FileSystem extends CloudFS<_S3Error> {
 			});
 			if (!KeyCount) throw error;
 
-			return new Inode({ ino: narrowIno(inoFrom(key)), mode: S_IFDIR | 0o755 });
+			return new Inode({ ino: inoFrom(key), mode: S_IFDIR | 0o755 });
 		}
 	}
 
@@ -273,7 +267,7 @@ export class S3FileSystem extends CloudFS<_S3Error> {
 		// The root directory should always exist
 		if (path === '/') throw withErrno('EEXIST');
 
-		inode.ino = narrowIno(await this.allocIno());
+		inode.ino = await this.allocIno();
 
 		const { $metadata: $md } = await this.client.putObject({
 			Bucket: this.bucketName,
