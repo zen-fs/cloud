@@ -72,21 +72,20 @@ function checkStatus(metadata: ResponseMetadata, ...expected: number[]) {
 
 export class S3FileSystem extends CloudFS<_S3Error> {
 	protected prefix: string;
+	protected client: S3;
+	protected bucketName: string;
+	protected readonly randomInos: boolean;
 
 	/** The next inode number to use, and the end of those reserved */
 	private inos = { next: 0n, end: 0n };
 	private reserving?: Promise<void>;
 
-	// @todo [breaking] switch this to take `protected options` and set fields
-	public constructor(
-		protected client: S3,
-		protected bucketName: string,
-		prefix: string = '',
-		cacheTTL?: number,
-		protected readonly randomInos: boolean = false
-	) {
-		super(0x61777333, 'nfs-s3', cacheTTL, convertError);
-		const normalized = normalizePath('/' + prefix).slice(1);
+	public constructor(protected readonly options: S3Options) {
+		super(0x61777333, 'nfs-s3', options.cacheTTL, convertError);
+		this.client = options.client;
+		this.bucketName = options.bucketName;
+		this.randomInos = options.randomInos ?? false;
+		const normalized = normalizePath('/' + (options.prefix ?? '')).slice(1);
 		this.prefix = normalized ? normalized + '/' : '';
 	}
 
@@ -349,7 +348,7 @@ const _S3Bucket = {
 		return true;
 	},
 	create(opt: S3Options): S3FileSystem {
-		return new S3FileSystem(opt.client, opt.bucketName, opt.prefix, opt.cacheTTL, opt.randomInos);
+		return new S3FileSystem(opt);
 	},
 } as const satisfies Backend<S3FileSystem, S3Options>;
 type _S3Bucket = typeof _S3Bucket;
